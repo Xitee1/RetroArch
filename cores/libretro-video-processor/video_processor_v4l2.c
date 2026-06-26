@@ -261,7 +261,6 @@ static void enumerate_video_devices(char *s, size_t len)
 static void enumerate_audio_devices(char *s, size_t len)
 {
 #ifdef HAVE_ALSA
-   int ndevs;
    void **hints, **n;
    char *ioid, *name, *descr;
 #endif
@@ -269,11 +268,14 @@ static void enumerate_audio_devices(char *s, size_t len)
    memset(s, 0, len);
    appendstr(s, "Audio capture device; ", len);
 
+   /* Always offer "none" as the first (default) option so the core can be
+    * started without any audio capture device present. */
+   appendstr(s, "none", len);
+
 #ifdef HAVE_ALSA
    if (snd_device_name_hint(-1, "pcm", &hints) < 0)
       return;
 
-   ndevs = 0;
    for (n = hints; *n; n++)
    {
       ioid = snd_device_name_get_hint(*n, "IOID");
@@ -302,10 +304,10 @@ static void enumerate_audio_devices(char *s, size_t len)
          continue;
       }
 
-      if (ndevs > 0)
-         appendstr(s, "|", len);
+      /* "none" already occupies the first slot, so every enumerated
+       * device needs a leading separator. */
+      appendstr(s, "|", len);
       appendstr(s, name, len);
-      ++ndevs;
 
       /* Not sure if this is necessary
        * but ensuring things are free/NULL */
@@ -458,7 +460,9 @@ static bool open_devices(void)
          (caps.version >> 8) & 0xff, caps.version & 0xff);
 
 #ifdef HAVE_ALSA
-   if (audiodev.value)
+   /* Skip all audio setup when no capture device is selected. Treat both a
+    * missing variable and the explicit "none" option as "no audio". */
+   if (audiodev.value && strcmp(audiodev.value, "none") != 0)
    {
       snd_pcm_hw_params_t *hw_params;
       unsigned int rate;
@@ -774,7 +778,14 @@ void source_v4l2_normal(int width, int height)
    }
 
    bufcp = video_buf;
-   memcpy( (uint32_t*) frame_cap, (uint8_t*) v4l2_capbuf[video_buf.index].start, video_format.fmt.pix.width * video_format.fmt.pix.height * 3);
+   /* frame_cap is allocated as video_cap_width * video_cap_height * 3.
+    * Never copy more than that, and never read past the captured buffer. */
+   {
+      size_t copy_size = (size_t)video_cap_width * video_cap_height * 3;
+      if (copy_size > v4l2_capbuf[video_buf.index].len)
+         copy_size = v4l2_capbuf[video_buf.index].len;
+      memcpy(frame_cap, v4l2_capbuf[video_buf.index].start, copy_size);
+   }
 
    error = v4l2_ioctl(video_device_fd, VIDIOC_QBUF, &video_buf);
    if (error != 0)
@@ -819,9 +830,14 @@ void source_v4l2_alternate_hack(int width, int height)
 
    /* Let's get the data as fast as possible! */
    bufcp = video_buf;
-   memcpy( (uint32_t*) frame_cap,
-         (uint8_t*)v4l2_capbuf[video_buf.index].start,
-         video_format.fmt.pix.width * video_format.fmt.pix.height * 3);
+   /* frame_cap is allocated as video_cap_width * video_cap_height * 3.
+    * Never copy more than that, and never read past the captured buffer. */
+   {
+      size_t copy_size = (size_t)video_cap_width * video_cap_height * 3;
+      if (copy_size > v4l2_capbuf[video_buf.index].len)
+         copy_size = v4l2_capbuf[video_buf.index].len;
+      memcpy(frame_cap, v4l2_capbuf[video_buf.index].start, copy_size);
+   }
 
    v4l2_munmap(v4l2_capbuf[0].start, v4l2_capbuf[0].len);
 
@@ -1281,7 +1297,6 @@ RETRO_API bool VIDEOPROC_CORE_PREFIX(retro_load_game)(const struct retro_game_in
       }
 
       fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_BGR24;
-      fmt.fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
       fmt.fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
       fmt.fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
 
@@ -1335,38 +1350,48 @@ RETRO_API bool VIDEOPROC_CORE_PREFIX(retro_load_game)(const struct retro_game_in
          return false;
       }
 
-      /* skipping this for (magewell usb) since the std ioctl gives errors
-       * unsure if this will impact other cards
+      /* Querying analog TV standards (PAL/NTSC). The uvcvideo skip below was
+       * added for Magewell USB cards, but modern HDMI/USB capture devices in
+       * general don't support analog standards, so treat any failure here as
+       * non-fatal: log a warning and fall back to the default 60fps timing
+       * (video_standard.frameperiod stays 0, handled in retro_get_system_av_info).
        */
       if(strcmp((const char*)caps.driver, "uvcvideo")  != 0)
       {
          error = v4l2_ioctl(video_device_fd, VIDIOC_G_STD, &std_id);
          if (error != 0)
          {
-            printf("VIDIOC_G_STD failed: %s\n", strerror(errno));
-            return false;
+            printf("VIDIOC_G_STD failed (non-fatal): %s\n", strerror(errno));
          }
-         for (index = 0, std_found = false; ; index++)
+         else
          {
-            memset(&std, 0, sizeof(std));
-            std.index = index;
-            error     = v4l2_ioctl(video_device_fd, VIDIOC_ENUMSTD, &std);
-            if (error)
-               break;
-            if (std.id == std_id)
+            for (index = 0, std_found = false; ; index++)
             {
-               video_standard = std;
-               std_found      = true;
+               memset(&std, 0, sizeof(std));
+               std.index = index;
+               error     = v4l2_ioctl(video_device_fd, VIDIOC_ENUMSTD, &std);
+               if (error)
+                  break;
+               if (std.id == std_id)
+               {
+                  video_standard = std;
+                  std_found      = true;
+               }
+               printf("VIDIOC_ENUMSTD[%u]: %s%s\n", index, std.name, std.id == std_id ? " [*]" : "");
             }
-            printf("VIDIOC_ENUMSTD[%u]: %s%s\n", index, std.name, std.id == std_id ? " [*]" : "");
-         }
-         if (!std_found)
-         {
-            printf("VIDIOC_ENUMSTD did not contain std ID %08x\n", (unsigned)std_id);
-            return false;
+            if (!std_found)
+               printf("VIDIOC_ENUMSTD did not contain std ID %08x (non-fatal)\n", (unsigned)std_id);
          }
       }
       video_format = fmt;
+      /* fmt still holds the device's full frame height, but for the
+       * non-"interlaced"/non-"deinterlaced" capture modes we only copy a
+       * half-height field into frame_cap (video_cap_height). Keep
+       * video_format in sync with the buffer that is actually allocated
+       * (video_cap_width * video_cap_height * 3) to avoid a heap overflow
+       * in the source_v4l2_* memcpy (see issue #16457). */
+      video_format.fmt.pix.width  = video_cap_width;
+      video_format.fmt.pix.height = video_cap_height;
       /* TODO Check if what we got is indeed what we asked for */
 
       memset(&reqbufs, 0, sizeof(reqbufs));
