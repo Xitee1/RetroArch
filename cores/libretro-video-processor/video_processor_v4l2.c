@@ -461,8 +461,12 @@ static bool open_devices(void)
 
 #ifdef HAVE_ALSA
    /* Skip all audio setup when no capture device is selected. Treat both a
-    * missing variable and the explicit "none" option as "no audio". */
-   if (audiodev.value && strcmp(audiodev.value, "none") != 0)
+    * missing variable and the explicit "none" option as "no audio".
+    * Also skip when audio_handle is already open: a video-only reconfigure
+    * (e.g. a resolution change) keeps the existing audio device alive so we
+    * don't close and immediately reopen the same ALSA device while its async
+    * capture callback is still running (which races and returns EBUSY). */
+   if (audio_handle == NULL && audiodev.value && strcmp(audiodev.value, "none") != 0)
    {
       snd_pcm_hw_params_t *hw_params;
       unsigned int rate;
@@ -541,7 +545,9 @@ static bool open_devices(void)
    return true;
 }
 
-static void close_devices(void)
+static void unload_game_internal(bool keep_audio);
+
+static void close_audio_device(void)
 {
 #ifdef HAVE_ALSA
    if (audio_handle)
@@ -550,12 +556,21 @@ static void close_devices(void)
       audio_handle = NULL;
    }
 #endif
+}
 
+static void close_video_device(void)
+{
    if (video_device_fd != -1)
    {
       v4l2_close(video_device_fd);
       video_device_fd = -1;
    }
+}
+
+static void close_devices(void)
+{
+   close_audio_device();
+   close_video_device();
 }
 
 RETRO_API void VIDEOPROC_CORE_PREFIX(retro_deinit)(void)
@@ -580,14 +595,10 @@ RETRO_API void VIDEOPROC_CORE_PREFIX(retro_get_system_info)(struct retro_system_
 RETRO_API void VIDEOPROC_CORE_PREFIX(retro_get_system_av_info)(struct retro_system_av_info *info)
 {
    struct retro_variable videodev = { "videoproc_videodev", NULL };
-   struct retro_variable capture_resolution = { "videoproc_capture_resolution", NULL };
    struct v4l2_cropcap cc;
    int error;
-   char splitresolution[ENVVAR_BUFLEN];
-   char* token;
 
    VIDEOPROC_CORE_PREFIX(environment_cb)(RETRO_ENVIRONMENT_GET_VARIABLE, &videodev);
-   VIDEOPROC_CORE_PREFIX(environment_cb)(RETRO_ENVIRONMENT_GET_VARIABLE, &capture_resolution);
 
    if (strcmp(videodev.value, "dummy") == 0)
    {
@@ -608,24 +619,13 @@ RETRO_API void VIDEOPROC_CORE_PREFIX(retro_get_system_av_info)(struct retro_syst
       cc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
       error = v4l2_ioctl(video_device_fd, VIDIOC_CROPCAP, &cc);
 
+      /* video_format already holds the resolution the driver granted in
+       * retro_load_game (clamped to a supported mode). Report that directly;
+       * re-parsing the requested option string here would overwrite it with a
+       * size the hardware may have rejected and desync the buffers. */
       info->geometry.base_width  = info->geometry.max_width = video_format.fmt.pix.width;
       info->geometry.base_height = video_format.fmt.pix.height;
 
-      if(capture_resolution.value != NULL)
-         strlcpy(video_capture_resolution, capture_resolution.value, sizeof(video_capture_resolution));
-      else
-         strlcpy(video_capture_resolution, "auto", sizeof(video_capture_resolution));
-
-      if (strcmp(video_capture_resolution, "auto") != 0)
-      {
-         strlcpy(splitresolution, video_capture_resolution, sizeof(splitresolution));
-         token = strtok(splitresolution, "x");
-         info->geometry.base_width  = info->geometry.max_width = video_format.fmt.pix.width = atoi(token);
-         token = strtok(NULL, "x");
-         info->geometry.base_height = video_format.fmt.pix.height = atoi(token);
-         printf("Resolution postfix %ux%u\n", info->geometry.base_width,
-                info->geometry.base_height);
-      }
       /* no doubling for interlaced or deinterlaced capture */
       nodouble = strcmp(video_capture_mode, "deinterlaced") == 0 || strcmp(video_capture_mode, "interlaced") == 0;
       info->geometry.max_height = nodouble ? video_format.fmt.pix.height : video_format.fmt.pix.height * 2;
@@ -1052,15 +1052,28 @@ RETRO_API void VIDEOPROC_CORE_PREFIX(retro_run)(void)
       /* Video or Audio device(s) has(ve) been changed
        * TODO We may get away without resetting devices when changing output mode...
        */
-      if ((videodev.value    && (strcmp(video_device, videodev.value) != 0)) ||\
-          (audiodev.value    && (strcmp(audio_device, audiodev.value) != 0)) ||\
-          (capturemode.value && (strcmp(video_capture_mode, capturemode.value) != 0)) ||\
-          (captureresolution.value && (strcmp(video_capture_resolution, captureresolution.value) != 0)) ||\
-          (outputmode.value  && (strcmp(video_output_mode,  outputmode.value)  != 0)))
+      bool video_changed = (videodev.value    && (strcmp(video_device, videodev.value) != 0)) ||
+          (capturemode.value && (strcmp(video_capture_mode, capturemode.value) != 0)) ||
+          (captureresolution.value && (strcmp(video_capture_resolution, captureresolution.value) != 0)) ||
+          (outputmode.value  && (strcmp(video_output_mode,  outputmode.value)  != 0));
+      bool audio_changed = (audiodev.value && (strcmp(audio_device, audiodev.value) != 0));
+
+      if (video_changed || audio_changed)
       {
-          VIDEOPROC_CORE_PREFIX(retro_unload_game)();
+          /* Keep the audio device alive across a video-only reconfigure so the
+           * running ALSA capture isn't torn down and reopened (which races its
+           * async callback and fails with EBUSY). */
+          bool keep_audio = !audio_changed && (audio_device[0] != '\0');
+          unload_game_internal(keep_audio);
           /* This core does not cares for the retro_game_info * argument? */
-          VIDEOPROC_CORE_PREFIX(retro_load_game)(NULL);
+          if (!VIDEOPROC_CORE_PREFIX(retro_load_game)(NULL))
+          {
+             /* Reload failed: the buffers we just freed are gone. Output a
+              * blank frame and stay idle rather than dereferencing them; the
+              * user can pick a working configuration to retry. */
+             VIDEOPROC_CORE_PREFIX(video_refresh_cb)(NULL, 0, 0, 0);
+             return;
+          }
       }
 
       if (frametimes.value != NULL)
@@ -1068,6 +1081,14 @@ RETRO_API void VIDEOPROC_CORE_PREFIX(retro_run)(void)
    }
 
    VIDEOPROC_CORE_PREFIX(input_poll_cb)();
+
+   /* No frame buffers means a previous (re)load left the core without a usable
+    * device. Stay idle instead of dereferencing NULL buffers. */
+   if (frame_cap == NULL || frame_out == NULL)
+   {
+      VIDEOPROC_CORE_PREFIX(video_refresh_cb)(NULL, 0, 0, 0);
+      return;
+   }
 
    /* printf("%d %d %d %s\n", video_cap_width, video_cap_height, video_buf.field, video_output_mode);
     * TODO pass frame_curr to source_* functions
@@ -1210,6 +1231,9 @@ RETRO_API bool VIDEOPROC_CORE_PREFIX(retro_load_game)(const struct retro_game_in
    int error;
    char splitresolution[ENVVAR_BUFLEN];
    char* token;
+#ifdef HAVE_ALSA
+   bool had_audio = (audio_handle != NULL);
+#endif
 
    if (open_devices() == false)
    {
@@ -1219,7 +1243,11 @@ RETRO_API bool VIDEOPROC_CORE_PREFIX(retro_load_game)(const struct retro_game_in
    }
 
 #ifdef HAVE_ALSA
-   if (audio_handle != NULL)
+   /* Only (re)register the async audio callback when the audio device was
+    * freshly opened. On a video-only reconfigure the device (and its already
+    * registered callback) is kept alive, so re-registering would needlessly
+    * restart it. */
+   if (!had_audio && audio_handle != NULL)
    {
        struct retro_audio_callback audio_cb;
        audio_cb.callback = audio_callback;
@@ -1313,22 +1341,15 @@ RETRO_API bool VIDEOPROC_CORE_PREFIX(retro_load_game)(const struct retro_game_in
       /* TODO Query the size and FPS */
       if (strcmp(video_capture_mode, "interlaced") == 0)
       {
-         v4l2_ncapbuf_target         = 2;
-         fmt.fmt.pix.field           = V4L2_FIELD_INTERLACED;
-         video_format.fmt.pix.height = fmt.fmt.pix.height;
-         video_cap_height            = fmt.fmt.pix.height;
+         v4l2_ncapbuf_target = 2;
+         fmt.fmt.pix.field   = V4L2_FIELD_INTERLACED;
       }
       else
       {
-         v4l2_ncapbuf_target         = 2;
-         video_format.fmt.pix.height = fmt.fmt.pix.height/2;
-         video_cap_height            = fmt.fmt.pix.height/2;
+         v4l2_ncapbuf_target = 2;
          if (strcmp(video_capture_mode, "deinterlaced") == 0)
-         {
-            v4l2_ncapbuf_target         = 2;
-            video_format.fmt.pix.height = fmt.fmt.pix.height;
-            video_cap_height            = fmt.fmt.pix.height;
-         } else if (strcmp(video_capture_mode, "alternate") == 0)
+            v4l2_ncapbuf_target = 2;
+         else if (strcmp(video_capture_mode, "alternate") == 0)
             fmt.fmt.pix.field = V4L2_FIELD_ALTERNATE;
          else if (strcmp(video_capture_mode, "top") == 0)
             fmt.fmt.pix.field = V4L2_FIELD_TOP;
@@ -1341,14 +1362,26 @@ RETRO_API bool VIDEOPROC_CORE_PREFIX(retro_load_game)(const struct retro_game_in
          }
       }
 
-      video_cap_width = fmt.fmt.pix.width;
-
       error = v4l2_ioctl(video_device_fd, VIDIOC_S_FMT, &fmt);
       if (error != 0)
       {
          printf("VIDIOC_S_FMT failed: %s\n", strerror(errno));
          return false;
       }
+
+      /* S_FMT does not fail on an unsupported resolution: the driver silently
+       * clamps width/height (and may even change the pixelformat) to the
+       * nearest mode it supports and returns success. Derive every buffer
+       * dimension from the *granted* fmt, never from what we requested, so the
+       * conversion buffer (video_cap_width * video_cap_height * 3) and the
+       * source_v4l2_* memcpy always match the V4L2 buffer the driver actually
+       * allocated (otherwise: heap overflow / crash, see issue #16457). */
+      video_cap_width = fmt.fmt.pix.width;
+      if (   strcmp(video_capture_mode, "interlaced")   == 0
+          || strcmp(video_capture_mode, "deinterlaced") == 0)
+         video_cap_height = fmt.fmt.pix.height;
+      else
+         video_cap_height = fmt.fmt.pix.height / 2;
 
       /* Querying analog TV standards (PAL/NTSC). The uvcvideo skip below was
        * added for Magewell USB cards, but modern HDMI/USB capture devices in
@@ -1523,13 +1556,16 @@ RETRO_API bool VIDEOPROC_CORE_PREFIX(retro_load_game)(const struct retro_game_in
    return true;
 }
 
-RETRO_API void VIDEOPROC_CORE_PREFIX(retro_unload_game)(void)
+/* keep_audio leaves the audio device, its async callback and audio_device[]
+ * untouched. Used for a video-only reconfigure (resolution/capture mode/output
+ * mode change) so the running ALSA capture isn't bounced; see open_devices(). */
+static void unload_game_internal(bool keep_audio)
 {
    int i;
    struct v4l2_requestbuffers reqbufs;
 
 #ifdef HAVE_ALSA
-   if (audio_handle != NULL)
+   if (!keep_audio && audio_handle != NULL)
    {
        VIDEOPROC_CORE_PREFIX(environment_cb)(RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK, NULL);
    }
@@ -1587,9 +1623,18 @@ RETRO_API void VIDEOPROC_CORE_PREFIX(retro_unload_game)(void)
       ft_info2 = NULL;
    }
 
-   close_devices();
+   close_video_device();
    video_device[0] = '\0';
-   audio_device[0] = '\0';
+   if (!keep_audio)
+   {
+      close_audio_device();
+      audio_device[0] = '\0';
+   }
+}
+
+RETRO_API void VIDEOPROC_CORE_PREFIX(retro_unload_game)(void)
+{
+   unload_game_internal(false);
 }
 
 RETRO_API bool VIDEOPROC_CORE_PREFIX(retro_load_game_special)(unsigned game_type,
