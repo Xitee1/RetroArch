@@ -85,6 +85,7 @@ struct v4l2_resolution v4l2_resolutions[] =
    {480,320},
    {640,480},
    {720,480},
+   {720,576},
    {800,600},
    {960,720},
    {1024,768},
@@ -332,13 +333,126 @@ static void enumerate_audio_devices(char *s, size_t len)
 #endif
 }
 
-static void list_resolutions(char *capture_resolutions, size_t len)
+/* Probe a single V4L2 device for the discrete capture resolutions it
+ * actually supports and merge them (deduplicated) into out[]. Returns the
+ * updated entry count. Stepwise/continuous framesize types are skipped here;
+ * "auto" still lets the driver pick a size for such devices. */
+static size_t probe_resolutions(const char *device,
+      struct v4l2_resolution *out, size_t count, size_t max)
 {
+   int fd;
+   uint32_t fmt_index;
+
+   fd = v4l2_open(device, O_RDWR, 0);
+   if (fd == -1)
+      return count;
+
+   for (fmt_index = 0; ; fmt_index++)
+   {
+      struct v4l2_fmtdesc fmtdesc;
+      uint32_t size_index;
+
+      memset(&fmtdesc, 0, sizeof(fmtdesc));
+      fmtdesc.index = fmt_index;
+      fmtdesc.type  = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+      if (v4l2_ioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) != 0)
+         break;
+
+      for (size_index = 0; ; size_index++)
+      {
+         struct v4l2_frmsizeenum frmsize;
+         size_t i;
+         bool dup = false;
+
+         memset(&frmsize, 0, sizeof(frmsize));
+         frmsize.index        = size_index;
+         frmsize.pixel_format = fmtdesc.pixelformat;
+         if (v4l2_ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &frmsize) != 0)
+            break;
+         if (frmsize.type != V4L2_FRMSIZE_TYPE_DISCRETE)
+            break;
+
+         for (i = 0; i < count; i++)
+            if (   out[i].width  == (int)frmsize.discrete.width
+                && out[i].height == (int)frmsize.discrete.height)
+            {
+               dup = true;
+               break;
+            }
+         if (!dup && count < max)
+         {
+            out[count].width  = (int)frmsize.discrete.width;
+            out[count].height = (int)frmsize.discrete.height;
+            count++;
+         }
+      }
+   }
+
+   v4l2_close(fd);
+   return count;
+}
+
+/* Order ascending (width, then height) so the smallest supported mode is the
+ * default option and the menu reads naturally. */
+static int resolution_cmp(const void *a, const void *b)
+{
+   const struct v4l2_resolution *ra = (const struct v4l2_resolution *)a;
+   const struct v4l2_resolution *rb = (const struct v4l2_resolution *)b;
+   if (ra->width != rb->width)
+      return ra->width - rb->width;
+   return ra->height - rb->height;
+}
+
+/* Build the capture-resolution option list by probing every connected capture
+ * device for the sizes it really reports. video_devices is the option string
+ * built by enumerate_video_devices ("Video capture device; /dev/videoN|..."),
+ * so we reuse it instead of walking udev a second time. Falls back to the
+ * built-in v4l2_resolutions[] table when nothing could be probed (no device
+ * present, or a driver that only reports stepwise sizes). */
+static void list_resolutions(char *capture_resolutions, size_t len,
+      const char *video_devices)
+{
+   struct v4l2_resolution probed[128];
+   size_t count = 0;
    size_t i, written;
+   char devices[ENVVAR_BUFLEN];
+   char *token, *saveptr;
+   const char *list;
+
+   /* Skip the "Video capture device; " menu label before tokenizing. */
+   list = strchr(video_devices, ';');
+   strlcpy(devices, list ? list + 1 : video_devices, sizeof(devices));
+
+   for (token = strtok_r(devices, "| ", &saveptr); token != NULL;
+        token = strtok_r(NULL, "| ", &saveptr))
+   {
+      if (strncmp(token, "/dev/video", strlen("/dev/video")) != 0)
+         continue;
+      count = probe_resolutions(token, probed, count,
+            sizeof(probed) / sizeof(probed[0]));
+   }
+
+   if (count > 0)
+      qsort(probed, count, sizeof(probed[0]), resolution_cmp);
+
    written = snprintf(capture_resolutions, len, "Capture resolution; ");
-   for (i = 0; i < sizeof(v4l2_resolutions) / sizeof(v4l2_resolutions[0]); i++)
-      written += snprintf(capture_resolutions + written, len - written, "%s%dx%d", i > 0 ? "|" : "",
-         v4l2_resolutions[i].width,v4l2_resolutions[i].height);
+
+   if (count == 0)
+   {
+      /* No device could be probed: fall back to the built-in table. */
+      for (i = 0; i < sizeof(v4l2_resolutions) / sizeof(v4l2_resolutions[0])
+            && written < len; i++)
+         written += snprintf(capture_resolutions + written, len - written,
+               "%s%dx%d", i > 0 ? "|" : "",
+               v4l2_resolutions[i].width, v4l2_resolutions[i].height);
+   }
+   else
+   {
+      for (i = 0; i < count && written < len; i++)
+         written += snprintf(capture_resolutions + written, len - written,
+               "%s%dx%d", i > 0 ? "|" : "",
+               probed[i].width, probed[i].height);
+   }
 }
 RETRO_API void VIDEOPROC_CORE_PREFIX(retro_set_environment)(retro_environment_t cb)
 {
@@ -376,8 +490,9 @@ RETRO_API void VIDEOPROC_CORE_PREFIX(retro_set_environment)(retro_environment_t 
    envvars[1].key   = "videoproc_audiodev";
    envvars[1].value = audio_devices;
 
-   if(envvars[3].value == NULL)
-      list_resolutions(capture_resolutions, sizeof(capture_resolutions));
+   /* Probe the connected device(s) for their real, supported resolutions
+    * rather than offering a fixed table the hardware may not honour. */
+   list_resolutions(capture_resolutions, sizeof(capture_resolutions), video_devices);
    appendstr(capture_resolutions, "|auto", ENVVAR_BUFLEN);
    envvars[3].key   = "videoproc_capture_resolution";
    envvars[3].value = capture_resolutions;
